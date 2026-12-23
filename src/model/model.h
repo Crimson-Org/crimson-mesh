@@ -21,6 +21,7 @@ typedef struct {
 
 /* A batch of triangles that share one material */
 typedef struct {
+	char *name;
 	ModelVertex *vertices;
 	/* Triangles, and the same corners as pairs for drawing each edge once */
 	uint32_t *indices, *edges;
@@ -33,14 +34,22 @@ typedef struct {
 
 /* Decoded texture pixels, 4 bytes of red, green, blue and alpha per pixel from the top row down */
 typedef struct {
+	char *name;
 	int width, height;
 	GBytes *pixels;
 } ModelTexture;
 
 /* How a material colours its triangles, with texture minus one when it has none */
 typedef struct {
+	char *name;
 	float colour[COLOUR_CHANNELS];
 	int texture;
+	/* The texture the file asks for, which may be missing, or NULL */
+	char *texture_name;
+	/* How strong its highlights are, from 0 for a matte surface */
+	float shine;
+	/* A mesh has it, since the loader adds a plain material that may be on none */
+	gboolean is_used;
 } ModelMaterial;
 
 /* A place in the scene tree, listed after its parent so a single pass works out each node's position */
@@ -95,7 +104,11 @@ typedef struct {
 	guint triangle_count, vertex_count;
 	/* Some nodes are bones, and a file of only bones and animations has no triangles at all */
 	gboolean has_skeleton;
-	char *format;
+	char *name;
+	/* The folder the file is in as people write it, the file's size in bytes, and when it was last changed */
+	char *folder;
+	goffset file_size;
+	GDateTime *changed;
 } Model;
 
 /* Reads the file on a worker thread and passes a Model, or an error with the loader's own message */

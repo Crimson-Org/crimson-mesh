@@ -4,29 +4,20 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "render/looks.h"
 #include "render/renderer.h"
+#include "render/shaders.h"
 
 #define SAMPLES 4
 /* Each upload step stops after this long, so a model of many meshes and textures spreads over several frames, while
  * one mesh or texture still goes up whole */
 #define UPLOAD_BUDGET_MICROSECONDS 6000
 #define ANISOTROPY 8.0f
-#define GRID_LINES 20
 #define JOINT_POINT_SIZE 7.0f
 #define JOINT_RIM_SIZE 10.0f
-#define ATTRIBUTE_POSITION 0
-#define ATTRIBUTE_NORMAL 1
-#define ATTRIBUTE_UV 2
-#define ATTRIBUTE_COLOUR 3
-#define ATTRIBUTE_JOINTS 4
-#define ATTRIBUTE_WEIGHTS 5
-#define LIGHT_COUNT 3
 #define TEXTURE_UNIT_BASE 0
 #define TEXTURE_UNIT_JOINTS 1
-/* Colours without alpha, such as lights and the background */
-#define RGB_CHANNELS 3
-#define SHADER_LOG_BYTES 1024
-/* The grid spans a whole power of ten, with every fifth line strong and the rest faint */
+/* Ten grid steps are a whole power of ten, and every fifth line is strong and the rest faint */
 #define GRID_SCALE_BASE 10
 #define MAJOR_GRID_EVERY 5
 #define MINOR_GRID_STRENGTH 0.45f
@@ -36,35 +27,13 @@
 #define GRID_FADE_START 0.3f
 #define GRID_FADE_MODEL_SIZES 2.5f
 #define GRID_FADE_LEAST_STEPS 4
-/* A soft shadow on the ground under the model, a little wider than the model and darkest in the middle */
-#define SHADOW_SPREAD 1.4f
+/* A soft shadow on the ground under the model, darkest in the middle and wide enough to show around a flat bottom */
+#define SHADOW_SPREAD 1.9f
 #define SHADOW_CORNERS 6
 /* Each grid step draws a line across each axis, two ends apiece */
 #define GRID_LINE_ENDS 4
 /* Joint matrices travel as a float texture, one texel per matrix column */
 #define JOINT_TEXELS MATRIX_ORDER
-
-/* The parts of a shader program the renderer sets each frame */
-typedef struct {
-	GLuint program;
-	GLint model, view, projection, normal_matrix, is_skinned, joint_base, joints, base_colour, base_texture;
-	GLint has_texture, eye, light_directions, light_colours, sky, ground, is_lit, is_wire, wire_colour;
-} SurfaceShader;
-
-typedef struct {
-	GLuint program;
-	GLint view_projection, point_size, tint, is_point, fade_centre, fade_radii, fade_start;
-} LineShader;
-
-typedef struct {
-	GLuint program;
-	GLint top, bottom, vignette;
-} BackgroundShader;
-
-typedef struct {
-	GLuint program;
-	GLint image;
-} CopyShader;
 
 /* One mesh's buffers on the graphics card */
 typedef struct {
@@ -79,10 +48,7 @@ typedef struct {
 } LineVertex;
 
 struct Renderer {
-	SurfaceShader surface;
-	LineShader lines;
-	BackgroundShader background;
-	CopyShader copy;
+	Shaders shaders;
 	gboolean is_es;
 	GLuint empty_array;
 	/* The ground holds the grid's lines and then the shadow's two triangles */
@@ -105,309 +71,11 @@ struct Renderer {
 	guint uploaded_meshes, uploaded_textures;
 };
 
-/* Light from three lamps and the sky, all in world directions except the headlight, which follows the eye */
-typedef struct {
-	float directions[LIGHT_COUNT][POINT_COMPONENTS];
-	float colours[LIGHT_COUNT][RGB_CHANNELS];
-	float sky[RGB_CHANNELS], ground[RGB_CHANNELS];
-	gboolean is_view_relative, is_lit;
-} LightingPreset;
-
-/* A backdrop from top to bottom, with a vignette that darkens the backdrop's sides, so the model looks softly lit */
-typedef struct {
-	float top[RGB_CHANNELS], bottom[RGB_CHANNELS];
-	float grid[COLOUR_CHANNELS], wire[COLOUR_CHANNELS];
-	float vignette;
-} BackgroundPreset;
-
-static const LightingPreset LIGHTING_PRESETS[LIGHTING_COUNT] = {
-	[LIGHTING_STUDIO] = {
-		{{-0.45f, -0.7f, -0.55f}, {0.7f, -0.3f, -0.4f}, {0.2f, -0.4f, 0.9f}},
-		{{1.5f, 1.45f, 1.38f}, {0.38f, 0.42f, 0.5f}, {0.7f, 0.72f, 0.8f}},
-		{0.22f, 0.23f, 0.26f}, {0.09f, 0.085f, 0.08f}, FALSE, TRUE,
-	},
-	[LIGHTING_DAYLIGHT] = {
-		{{-0.3f, -0.9f, -0.3f}, {0, 0, 0}, {0, 0, 0}},
-		{{1.9f, 1.75f, 1.5f}, {0, 0, 0}, {0, 0, 0}},
-		{0.26f, 0.32f, 0.44f}, {0.13f, 0.11f, 0.085f}, FALSE, TRUE,
-	},
-	[LIGHTING_HEADLIGHT] = {
-		{{0, 0, 1}, {0, 0, 0}, {0, 0, 0}},
-		{{1.4f, 1.4f, 1.4f}, {0, 0, 0}, {0, 0, 0}},
-		{0.16f, 0.16f, 0.18f}, {0.1f, 0.1f, 0.11f}, TRUE, TRUE,
-	},
-	[LIGHTING_FLAT] = {{{0}}, {{0}}, {0}, {0}, FALSE, FALSE},
-};
-
-static const BackgroundPreset BACKGROUND_PRESETS[BACKGROUND_COUNT] = {
-	[BACKGROUND_CHARCOAL] = {{0.17f, 0.18f, 0.2f}, {0.08f, 0.085f, 0.1f}, {1, 1, 1, 0.16f}, {0.31f, 0.78f, 0.78f, 0.7f},
-		0.3f},
-	[BACKGROUND_MIDNIGHT] = {{0.086f, 0.137f, 0.165f}, {0.04f, 0.07f, 0.086f}, {0.31f, 0.78f, 0.78f, 0.22f},
-		{0.31f, 0.78f, 0.78f, 0.75f}, 0.35f},
-	[BACKGROUND_STUDIO] = {{0.55f, 0.57f, 0.6f}, {0.27f, 0.28f, 0.31f}, {1, 1, 1, 0.22f}, {0.08f, 0.1f, 0.12f, 0.7f},
-		0.3f},
-	[BACKGROUND_LIGHT] = {{0.96f, 0.96f, 0.97f}, {0.82f, 0.84f, 0.87f}, {0, 0, 0, 0.16f}, {0.12f, 0.43f, 0.5f, 0.75f},
-		0.1f},
-	[BACKGROUND_BLACK] = {{0, 0, 0}, {0, 0, 0}, {1, 1, 1, 0.14f}, {0.31f, 0.78f, 0.78f, 0.7f}, 0},
-};
-
 static const float SHADOW_TINT[4] = {0, 0, 0, 0.42f};
 /* Magenta shows up on nearly any model, and the dark rim keeps joints visible on light ones */
 static const float SKELETON_COLOUR[4] = {1, 0.42f, 0.84f, 1};
 static const float JOINT_RIM[4] = {0.05f, 0.02f, 0.04f, 0.85f};
 static const float NO_TINT[4] = {1, 1, 1, 1};
-
-static const char *SURFACE_VERTEX =
-	"layout(location = " G_STRINGIFY(ATTRIBUTE_POSITION) ") in vec3 position;\n"
-	"layout(location = " G_STRINGIFY(ATTRIBUTE_NORMAL) ") in vec3 normal;\n"
-	"layout(location = " G_STRINGIFY(ATTRIBUTE_UV) ") in vec2 uv;\n"
-	"layout(location = " G_STRINGIFY(ATTRIBUTE_COLOUR) ") in vec4 colour;\n"
-	"layout(location = " G_STRINGIFY(ATTRIBUTE_JOINTS) ") in uvec4 joint_ids;\n"
-	"layout(location = " G_STRINGIFY(ATTRIBUTE_WEIGHTS) ") in vec4 weights;\n"
-	"uniform mat4 model, view, projection;\n"
-	"uniform mat3 normal_matrix;\n"
-	"uniform bool is_skinned;\n"
-	"uniform int joint_base;\n"
-	"uniform sampler2D joints;\n"
-	"out vec3 world_position, world_normal;\n"
-	"out vec2 texture_uv;\n"
-	"out vec4 vertex_colour;\n"
-	"mat4 get_joint(uint id) {\n"
-	"	int row = joint_base + int(id);\n"
-	"	return mat4(texelFetch(joints, ivec2(0, row), 0), texelFetch(joints, ivec2(1, row), 0),\n"
-	"		texelFetch(joints, ivec2(2, row), 0), texelFetch(joints, ivec2(3, row), 0));\n"
-	"}\n"
-	"void main() {\n"
-	"	mat4 place = model;\n"
-	"	mat3 turn = normal_matrix;\n"
-	"	float total = weights.x + weights.y + weights.z + weights.w;\n"
-	"	if (is_skinned && total > 0.0) {\n"
-	"		place = (get_joint(joint_ids.x) * weights.x + get_joint(joint_ids.y) * weights.y\n"
-	"			+ get_joint(joint_ids.z) * weights.z + get_joint(joint_ids.w) * weights.w) / total;\n"
-	"		turn = transpose(inverse(mat3(place)));\n"
-	"	}\n"
-	"	vec4 placed = place * vec4(position, 1.0);\n"
-	"	world_position = placed.xyz;\n"
-	"	world_normal = turn * normal;\n"
-	"	texture_uv = uv;\n"
-	"	vertex_colour = colour;\n"
-	"	gl_Position = projection * view * placed;\n"
-	"}\n";
-
-/* Colours are lit in linear light with a soft highlight, then tone mapped with the ACES fit and turned back to sRGB */
-static const char *SURFACE_FRAGMENT =
-	"const int LIGHT_COUNT = " G_STRINGIFY(LIGHT_COUNT) ";\n"
-	"const float GAMMA = 2.2;\n"
-	"const float CUTOUT_ALPHA = 0.1;\n"
-	"const float SHININESS = 48.0;\n"
-	"const float SHINE_STRENGTH = 0.18;\n"
-	"const float ACES_A = 2.51, ACES_B = 0.03, ACES_C = 2.43, ACES_D = 0.59, ACES_E = 0.14;\n"
-	"in vec3 world_position, world_normal;\n"
-	"in vec2 texture_uv;\n"
-	"in vec4 vertex_colour;\n"
-	"uniform vec4 base_colour, wire_colour;\n"
-	"uniform sampler2D base_texture;\n"
-	"uniform bool has_texture, is_lit, is_wire;\n"
-	"uniform vec3 eye, sky, ground;\n"
-	"uniform vec3 light_directions[LIGHT_COUNT], light_colours[LIGHT_COUNT];\n"
-	"out vec4 result;\n"
-	"void main() {\n"
-	"	if (is_wire) {\n"
-	"		result = wire_colour;\n"
-	"		return;\n"
-	"	}\n"
-	"	vec4 colour = base_colour * vec4(pow(vertex_colour.rgb, vec3(GAMMA)), vertex_colour.a);\n"
-	"	if (has_texture)\n"
-	"		colour *= texture(base_texture, texture_uv);\n"
-	"	if (colour.a < CUTOUT_ALPHA)\n"
-	"		discard;\n"
-	"	vec3 shade = colour.rgb;\n"
-	"	if (is_lit) {\n"
-	"		vec3 facing = normalize(world_normal);\n"
-	"		if (!gl_FrontFacing)\n"
-	"			facing = -facing;\n"
-	"		vec3 toward_eye = normalize(eye - world_position);\n"
-	"		vec3 light = mix(ground, sky, facing.y * 0.5 + 0.5);\n"
-	"		vec3 shine = vec3(0.0);\n"
-	"		for (int index = 0; index < LIGHT_COUNT; index++) {\n"
-	"			vec3 toward_light = -normalize(light_directions[index] + vec3(1e-6));\n"
-	"			float lit = max(dot(facing, toward_light), 0.0);\n"
-	"			light += light_colours[index] * lit;\n"
-	"			vec3 halfway = normalize(toward_light + toward_eye);\n"
-	"			shine += light_colours[index] * pow(max(dot(facing, halfway), 0.0), SHININESS) * SHINE_STRENGTH\n"
-	"				* step(0.0, lit);\n"
-	"		}\n"
-	"		shade = shade * light + shine;\n"
-	"		shade = shade * (ACES_A * shade + ACES_B) / (shade * (ACES_C * shade + ACES_D) + ACES_E);\n"
-	"	}\n"
-	"	result = vec4(pow(clamp(shade, 0.0, 1.0), vec3(1.0 / GAMMA)), 1.0);\n"
-	"}\n";
-
-static const char *LINE_VERTEX =
-	"layout(location = " G_STRINGIFY(ATTRIBUTE_POSITION) ") in vec3 position;\n"
-	"layout(location = " G_STRINGIFY(ATTRIBUTE_COLOUR) ") in vec4 colour;\n"
-	"uniform mat4 view_projection;\n"
-	"uniform float point_size;\n"
-	"out vec4 line_colour;\n"
-	"out vec3 line_place;\n"
-	"void main() {\n"
-	"	line_colour = colour;\n"
-	"	line_place = position;\n"
-	"	gl_PointSize = point_size;\n"
-	"	gl_Position = view_projection * vec4(position, 1.0);\n"
-	"}\n";
-
-/* Shapes on the ground, the grid and the shadow, fade out across the ground from a centre, over an ellipse with the
- * given radii, and other lines draw in full */
-static const char *LINE_FRAGMENT =
-	"in vec4 line_colour;\n"
-	"in vec3 line_place;\n"
-	"uniform vec4 tint;\n"
-	"uniform bool is_point;\n"
-	"uniform vec3 fade_centre;\n"
-	"uniform vec2 fade_radii;\n"
-	"uniform float fade_start;\n"
-	"out vec4 result;\n"
-	"void main() {\n"
-	"	if (is_point && length(gl_PointCoord - vec2(0.5)) > 0.5)\n"
-	"		discard;\n"
-	"	float strength = 1.0;\n"
-	"	if (fade_radii.x > 0.0)\n"
-	"		strength -= smoothstep(fade_start, 1.0, length((line_place.xz - fade_centre.xz) / fade_radii));\n"
-	"	result = line_colour * tint * vec4(1.0, 1.0, 1.0, strength);\n"
-	"}\n";
-
-/* One triangle larger than the screen, with place running from 0 to 1 across the screen, for the background and the
- * copy */
-static const char *SCREEN_VERTEX =
-	"out vec2 place;\n"
-	"void main() {\n"
-	"	vec2 corner = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
-	"	place = corner;\n"
-	"	gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);\n"
-	"}\n";
-
-/* Copies the resolved frame into the area's own buffer, whatever format that buffer has, and always opaque, since
- * blended lines lower the frame's alpha and the window's colour would show through the lines */
-static const char *COPY_FRAGMENT =
-	"in vec2 place;\n"
-	"uniform sampler2D image;\n"
-	"out vec4 result;\n"
-	"void main() {\n"
-	"	result = vec4(texture(image, place).rgb, 1.0);\n"
-	"}\n";
-
-/* The colour runs from the bottom colour halfway to the top colour, so the top edge meets a dark title bar softly,
- * and the vignette darkens the sides more than the top and bottom */
-static const char *BACKGROUND_FRAGMENT =
-	"const vec2 VIGNETTE_SHAPE = vec2(2.0, 1.0);\n"
-	"in vec2 place;\n"
-	"uniform vec3 top, bottom;\n"
-	"uniform float vignette;\n"
-	"out vec4 result;\n"
-	"void main() {\n"
-	"	vec3 colour = mix(bottom, top, clamp(place.y * 0.5, 0.0, 1.0));\n"
-	"	vec2 from_centre = (place - vec2(0.5)) * VIGNETTE_SHAPE;\n"
-	"	colour *= 1.0 - vignette * dot(from_centre, from_centre);\n"
-	"	result = vec4(colour, 1.0);\n"
-	"}\n";
-
-
-/* The same shaders run on desktop OpenGL and on OpenGL ES, which only differ in this first line */
-static const char *get_shader_header(gboolean is_es) {
-	return is_es ? "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
-		: "#version 330 core\n";
-}
-
-
-static GLuint compile_stage(GLenum stage, const char *source, gboolean is_es, GError **error) {
-	GLuint shader = glCreateShader(stage);
-	const char *parts[] = {get_shader_header(is_es), source};
-	glShaderSource(shader, G_N_ELEMENTS(parts), parts, NULL);
-	glCompileShader(shader);
-	GLint is_compiled = 0;
-	glGetShaderiv(shader, GL_COMPILE_STATUS, &is_compiled);
-	if (is_compiled)
-		return shader;
-	char log[SHADER_LOG_BYTES] = "";
-	glGetShaderInfoLog(shader, sizeof(log), NULL, log);
-	g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "A shader did not compile: %s", log);
-	glDeleteShader(shader);
-	return 0;
-}
-
-
-static GLuint link_program(const char *vertex_source, const char *fragment_source, gboolean is_es, GError **error) {
-	GLuint vertex = compile_stage(GL_VERTEX_SHADER, vertex_source, is_es, error);
-	if (!vertex)
-		return 0;
-	GLuint fragment = compile_stage(GL_FRAGMENT_SHADER, fragment_source, is_es, error);
-	if (!fragment) {
-		glDeleteShader(vertex);
-		return 0;
-	}
-	GLuint program = glCreateProgram();
-	glAttachShader(program, vertex);
-	glAttachShader(program, fragment);
-	glLinkProgram(program);
-	glDeleteShader(vertex);
-	glDeleteShader(fragment);
-	GLint is_linked = 0;
-	glGetProgramiv(program, GL_LINK_STATUS, &is_linked);
-	if (is_linked)
-		return program;
-	char log[SHADER_LOG_BYTES] = "";
-	glGetProgramInfoLog(program, sizeof(log), NULL, log);
-	g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "A shader did not link: %s", log);
-	glDeleteProgram(program);
-	return 0;
-}
-
-
-static gboolean create_shaders(Renderer *renderer, GError **error) {
-	SurfaceShader *surface = &renderer->surface;
-	gboolean is_es = renderer->is_es;
-	surface->program = link_program(SURFACE_VERTEX, SURFACE_FRAGMENT, is_es, error);
-	renderer->lines.program = surface->program ? link_program(LINE_VERTEX, LINE_FRAGMENT, is_es, error) : 0;
-	renderer->background.program = renderer->lines.program ? link_program(SCREEN_VERTEX, BACKGROUND_FRAGMENT,
-		is_es, error) : 0;
-	renderer->copy.program = renderer->background.program ? link_program(SCREEN_VERTEX, COPY_FRAGMENT, is_es, error)
-		: 0;
-	if (!renderer->copy.program)
-		return FALSE;
-	GLuint program = surface->program;
-	surface->model = glGetUniformLocation(program, "model");
-	surface->view = glGetUniformLocation(program, "view");
-	surface->projection = glGetUniformLocation(program, "projection");
-	surface->normal_matrix = glGetUniformLocation(program, "normal_matrix");
-	surface->is_skinned = glGetUniformLocation(program, "is_skinned");
-	surface->joint_base = glGetUniformLocation(program, "joint_base");
-	surface->joints = glGetUniformLocation(program, "joints");
-	surface->base_colour = glGetUniformLocation(program, "base_colour");
-	surface->base_texture = glGetUniformLocation(program, "base_texture");
-	surface->has_texture = glGetUniformLocation(program, "has_texture");
-	surface->eye = glGetUniformLocation(program, "eye");
-	surface->light_directions = glGetUniformLocation(program, "light_directions");
-	surface->light_colours = glGetUniformLocation(program, "light_colours");
-	surface->sky = glGetUniformLocation(program, "sky");
-	surface->ground = glGetUniformLocation(program, "ground");
-	surface->is_lit = glGetUniformLocation(program, "is_lit");
-	surface->is_wire = glGetUniformLocation(program, "is_wire");
-	surface->wire_colour = glGetUniformLocation(program, "wire_colour");
-	renderer->lines.view_projection = glGetUniformLocation(renderer->lines.program, "view_projection");
-	renderer->lines.point_size = glGetUniformLocation(renderer->lines.program, "point_size");
-	renderer->lines.tint = glGetUniformLocation(renderer->lines.program, "tint");
-	renderer->lines.is_point = glGetUniformLocation(renderer->lines.program, "is_point");
-	renderer->lines.fade_centre = glGetUniformLocation(renderer->lines.program, "fade_centre");
-	renderer->lines.fade_radii = glGetUniformLocation(renderer->lines.program, "fade_radii");
-	renderer->lines.fade_start = glGetUniformLocation(renderer->lines.program, "fade_start");
-	renderer->background.top = glGetUniformLocation(renderer->background.program, "top");
-	renderer->background.bottom = glGetUniformLocation(renderer->background.program, "bottom");
-	renderer->background.vignette = glGetUniformLocation(renderer->background.program, "vignette");
-	renderer->copy.image = glGetUniformLocation(renderer->copy.program, "image");
-	return TRUE;
-}
-
 
 static void describe_line_vertices(GLuint array, GLuint buffer) {
 	glBindVertexArray(array);
@@ -425,7 +93,7 @@ static void describe_line_vertices(GLuint array, GLuint buffer) {
 Renderer *create_renderer(gboolean is_es, GError **error) {
 	Renderer *renderer = g_new0(Renderer, 1);
 	renderer->is_es = is_es;
-	if (!create_shaders(renderer, error)) {
+	if (!create_shaders(&renderer->shaders, is_es, error)) {
 		free_renderer(renderer);
 		return NULL;
 	}
@@ -484,10 +152,7 @@ static void release_frame_buffer(Renderer *renderer) {
 void free_renderer(Renderer *renderer) {
 	release_model(renderer);
 	release_frame_buffer(renderer);
-	glDeleteProgram(renderer->surface.program);
-	glDeleteProgram(renderer->lines.program);
-	glDeleteProgram(renderer->background.program);
-	glDeleteProgram(renderer->copy.program);
+	free_shaders(&renderer->shaders);
 	glDeleteVertexArrays(1, &renderer->empty_array);
 	glDeleteVertexArrays(1, &renderer->grid_array);
 	glDeleteBuffers(1, &renderer->grid_buffer);
@@ -510,24 +175,25 @@ static void add_shadow(Renderer *renderer, GArray *vertices, Vector3 centre) {
 }
 
 
-/* Twenty lines each way, with stronger lines at each 5th, sized to the power of ten above the model's largest side, so
- * a tall model stands on as wide a grid as a long one, then the shadow */
+/* Steps a tenth of the power of ten above the model's largest side, so a tall model stands on as wide a grid as a long
+ * one, as far as the grid shows, then the shadow */
 static void build_ground(Renderer *renderer, const Model *model) {
 	Vector3 size = subtract_vectors(model->maximum, model->minimum);
 	float largest = fmaxf(fmaxf(fmaxf(size.x, size.y), size.z), SMALLEST_SIZE);
-	float extent = powf(GRID_SCALE_BASE, ceilf(log10f(largest)));
-	float step = extent * 2 / GRID_LINES;
+	float step = powf(GRID_SCALE_BASE, ceilf(log10f(largest)) - 1);
 	float centre_x = roundf((model->minimum.x + model->maximum.x) / 2 / step) * step;
 	float centre_z = roundf((model->minimum.z + model->maximum.z) / 2 / step) * step;
 	float ground = model->minimum.y;
 	Vector3 middle = scale_vector(add_vectors(model->minimum, model->maximum), 0.5f);
 	renderer->ground_centre = make_vector(middle.x, ground, middle.z);
 	float reach = get_vector_length(size) * GRID_FADE_MODEL_SIZES;
-	renderer->grid_fade_radius = fminf(fmaxf(reach, step * GRID_FADE_LEAST_STEPS), extent);
+	renderer->grid_fade_radius = fmaxf(reach, step * GRID_FADE_LEAST_STEPS);
+	int lines = (int)ceilf(renderer->grid_fade_radius / step);
+	float extent = (float)lines * step;
 	renderer->shadow_radius_x = fmaxf(size.x / 2 * SHADOW_SPREAD, SMALLEST_SIZE);
 	renderer->shadow_radius_z = fmaxf(size.z / 2 * SHADOW_SPREAD, SMALLEST_SIZE);
 	GArray *vertices = g_array_new(FALSE, FALSE, sizeof(LineVertex));
-	for (int line = -GRID_LINES / 2; line <= GRID_LINES / 2; line++) {
+	for (int line = -lines; line <= lines; line++) {
 		float strength = line % MAJOR_GRID_EVERY == 0 ? 1.0f : MINOR_GRID_STRENGTH;
 		float offset = (float)line * step;
 		LineVertex ends[GRID_LINE_ENDS] = {
@@ -677,17 +343,17 @@ static void prepare_frame_buffer(Renderer *renderer, int width, int height) {
 
 static void draw_background(Renderer *renderer, const BackgroundPreset *preset) {
 	glDisable(GL_DEPTH_TEST);
-	glUseProgram(renderer->background.program);
-	glUniform3fv(renderer->background.top, 1, preset->top);
-	glUniform3fv(renderer->background.bottom, 1, preset->bottom);
-	glUniform1f(renderer->background.vignette, preset->vignette);
+	glUseProgram(renderer->shaders.background.program);
+	glUniform3fv(renderer->shaders.background.top, 1, preset->top);
+	glUniform3fv(renderer->shaders.background.bottom, 1, preset->bottom);
+	glUniform1f(renderer->shaders.background.vignette, preset->vignette);
 	glBindVertexArray(renderer->empty_array);
 	glDrawArrays(GL_TRIANGLES, 0, TRIANGLE_CORNERS);
 }
 
 
 static void set_lighting(const Renderer *renderer, const RenderFrame *frame) {
-	const SurfaceShader *surface = &renderer->surface;
+	const SurfaceShader *surface = &renderer->shaders.surface;
 	const LightingPreset *preset = &LIGHTING_PRESETS[frame->options->lighting];
 	float directions[LIGHT_COUNT][POINT_COMPONENTS];
 	memcpy(directions, preset->directions, sizeof(directions));
@@ -700,7 +366,7 @@ static void set_lighting(const Renderer *renderer, const RenderFrame *frame) {
 	glUniform3fv(surface->light_colours, LIGHT_COUNT, &preset->colours[0][0]);
 	glUniform3fv(surface->sky, 1, preset->sky);
 	glUniform3fv(surface->ground, 1, preset->ground);
-	glUniform1i(surface->is_lit, preset->is_lit);
+	glUniform1i(surface->is_lit, frame->options->shows_shading);
 	glUniform3f(surface->eye, frame->eye.x, frame->eye.y, frame->eye.z);
 }
 
@@ -733,7 +399,7 @@ static gboolean can_skin(const Renderer *renderer) {
 
 static void draw_mesh(const Renderer *renderer, const RenderFrame *frame, guint mesh_index, const Matrix4 *place,
 	gboolean is_wire) {
-	const SurfaceShader *surface = &renderer->surface;
+	const SurfaceShader *surface = &renderer->shaders.surface;
 	const ModelMesh *mesh = &g_array_index(renderer->model->meshes, ModelMesh, mesh_index);
 	if (mesh_index >= renderer->uploaded_meshes || mesh->index_count == 0)
 		return;
@@ -750,6 +416,7 @@ static void draw_mesh(const Renderer *renderer, const RenderFrame *frame, guint 
 	glUniform1i(surface->is_skinned, is_skinned);
 	glUniform1i(surface->joint_base, (GLint)mesh->joint_base);
 	glUniform4fv(surface->base_colour, 1, material->colour);
+	glUniform1f(surface->shine, material->shine);
 	glUniform1i(surface->has_texture, has_texture);
 	glUniform1i(surface->is_wire, is_wire);
 	if (has_texture) {
@@ -778,7 +445,7 @@ static void draw_model(Renderer *renderer, const RenderFrame *frame, gboolean is
 
 
 static void draw_surfaces(Renderer *renderer, const RenderFrame *frame) {
-	const SurfaceShader *surface = &renderer->surface;
+	const SurfaceShader *surface = &renderer->shaders.surface;
 	glUseProgram(surface->program);
 	glUniformMatrix4fv(surface->view, 1, GL_FALSE, frame->view.values);
 	glUniformMatrix4fv(surface->projection, 1, GL_FALSE, frame->projection.values);
@@ -809,20 +476,20 @@ static void draw_surfaces(Renderer *renderer, const RenderFrame *frame) {
 
 static void use_line_shader(const Renderer *renderer, const RenderFrame *frame, float point_size, const float *tint) {
 	Matrix4 view_projection = multiply_matrices(&frame->projection, &frame->view);
-	glUseProgram(renderer->lines.program);
-	glUniformMatrix4fv(renderer->lines.view_projection, 1, GL_FALSE, view_projection.values);
-	glUniform1f(renderer->lines.point_size, point_size);
-	glUniform4fv(renderer->lines.tint, 1, tint);
-	glUniform1i(renderer->lines.is_point, FALSE);
-	glUniform2f(renderer->lines.fade_radii, 0, 0);
+	glUseProgram(renderer->shaders.lines.program);
+	glUniformMatrix4fv(renderer->shaders.lines.view_projection, 1, GL_FALSE, view_projection.values);
+	glUniform1f(renderer->shaders.lines.point_size, point_size);
+	glUniform4fv(renderer->shaders.lines.tint, 1, tint);
+	glUniform1i(renderer->shaders.lines.is_point, FALSE);
+	glUniform2f(renderer->shaders.lines.fade_radii, 0, 0);
 }
 
 
 static void fade_on_ground(const Renderer *renderer, float radius_x, float radius_z, float start) {
 	Vector3 centre = renderer->ground_centre;
-	glUniform3f(renderer->lines.fade_centre, centre.x, centre.y, centre.z);
-	glUniform2f(renderer->lines.fade_radii, radius_x, radius_z);
-	glUniform1f(renderer->lines.fade_start, start);
+	glUniform3f(renderer->shaders.lines.fade_centre, centre.x, centre.y, centre.z);
+	glUniform2f(renderer->shaders.lines.fade_radii, radius_x, radius_z);
+	glUniform1f(renderer->shaders.lines.fade_start, start);
 }
 
 
@@ -898,14 +565,14 @@ static void draw_skeleton(Renderer *renderer, const RenderFrame *frame) {
 	glBufferData(GL_ARRAY_BUFFER, bones->len * (GLsizeiptr)sizeof(LineVertex), bones->data, GL_STREAM_DRAW);
 	glDrawArrays(GL_LINES, 0, (GLsizei)bones->len);
 	glBufferData(GL_ARRAY_BUFFER, points->len * (GLsizeiptr)sizeof(LineVertex), points->data, GL_STREAM_DRAW);
-	glUniform1i(renderer->lines.is_point, TRUE);
+	glUniform1i(renderer->shaders.lines.is_point, TRUE);
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-	glUniform1f(renderer->lines.point_size, JOINT_RIM_SIZE);
-	glUniform4fv(renderer->lines.tint, 1, JOINT_RIM);
+	glUniform1f(renderer->shaders.lines.point_size, JOINT_RIM_SIZE);
+	glUniform4fv(renderer->shaders.lines.tint, 1, JOINT_RIM);
 	glDrawArrays(GL_POINTS, 0, (GLsizei)points->len);
-	glUniform1f(renderer->lines.point_size, JOINT_POINT_SIZE);
-	glUniform4fv(renderer->lines.tint, 1, NO_TINT);
+	glUniform1f(renderer->shaders.lines.point_size, JOINT_POINT_SIZE);
+	glUniform4fv(renderer->shaders.lines.tint, 1, NO_TINT);
 	glDrawArrays(GL_POINTS, 0, (GLsizei)points->len);
 	if (!renderer->is_es)
 		glDisable(GL_PROGRAM_POINT_SIZE);
@@ -935,10 +602,10 @@ void draw_renderer(Renderer *renderer, const RenderFrame *frame) {
 	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)target);
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_BLEND);
-	glUseProgram(renderer->copy.program);
+	glUseProgram(renderer->shaders.copy.program);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, renderer->resolve_texture);
-	glUniform1i(renderer->copy.image, 0);
+	glUniform1i(renderer->shaders.copy.image, 0);
 	glBindVertexArray(renderer->empty_array);
 	glDrawArrays(GL_TRIANGLES, 0, TRIANGLE_CORNERS);
 	glBindVertexArray(0);

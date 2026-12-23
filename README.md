@@ -39,11 +39,18 @@ Show the wireframe or the skeleton, and models with only a rig show their bones 
 
 ### Animations
 
-Animations play by themselves, and the bottom bar lets you pause, scrub or pick one.
+Animations play on their own, and the bar at the bottom pauses, scrubs and steps through them.\
+The list of animations opens at the one that plays and keeps your last search, so a file with hundreds of animations is easy to look through.
 
 ### Light and backdrop
 
-Switch between lighting setups and backgrounds.
+Turn the shading off to see the plain colours of a model, or pick a lighting setup and a background that suit it.
+
+### What is in the file
+
+The info panel shows the size of the model, its triangles and vertices, and every animation, mesh, material, texture and bone in the file, each in a section that opens and closes.\
+Bones show as a tree, and a click on an animation plays it.\
+You can select the text, or copy everything on show with one button.
 
 ## Building
 

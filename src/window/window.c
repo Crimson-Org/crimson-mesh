@@ -1,56 +1,48 @@
 #include <string.h>
 
-#include "lang/en.h"
-#include "common/widgets/loading.h"
+#include "app/state.h"
+#include "app/view-options.h"
 #include "common/app/log.h"
 #include "common/app/startup.h"
 #include "common/text/numbers.h"
+#include "common/text/paths.h"
+#include "common/widgets/loading.h"
 #include "common/window/file-drop.h"
+#include "lang/en.h"
 #include "model/model.h"
-#include "app/state.h"
-#include "app/view-options.h"
 #include "render/viewer.h"
+#include "window/animation-bar.h"
+#include "window/header.h"
+#include "window/info-panel.h"
 #include "window/window.h"
-#include "common/widgets/spacing.h"
 
-#define TIMELINE_WIDTH 320
-/* A narrow window folds the view switches into one menu and shortens the timeline, down to the window's smallest
- * size */
-#define NARROW_WINDOW "max-width: 800sp"
-#define NARROW_TIMELINE_WIDTH 160
+/* A narrow window folds the view switches into one menu and lays the info panel over the view, and a small one leaves
+ * the camera and the looks to the main menu too */
+#define NARROW_WINDOW "max-width: 860sp"
+#define SMALL_WINDOW "max-width: 640sp"
+/* A narrow view, also one beside the info panel, shortens the animation's name */
+#define NARROW_VIEW "max-width: 720sp"
 #define MINIMUM_WIDTH 480
 #define MINIMUM_HEIGHT 360
-#define TIMELINE_STEP 0.01
+#define MINIMUM_VIEW_HEIGHT 300
+#define INFO_LEAST_WIDTH 280
+#define INFO_MOST_WIDTH 340
 #define SUFFIX_PATTERN_START "*."
-#define HOME_FOLDER_MARK "~"
 /* A deep folder shows the folder's start and last few folders, with the ones between left out */
 #define SHOWN_LAST_FOLDERS 2
 #define LEFT_OUT_FOLDERS_MARK "..."
 #define VIEW_PAGE "view"
-#define ACCEL_ATTRIBUTE "accel"
-
-/* Keys that act on the view, which reach it only when no focused button or dialog took them */
-static const struct {
-	const char *key, *action;
-} VIEW_KEYS[] = {
-	{"f", "win.frame"}, {"Home", "win.frame"}, {"g", "app.grid"}, {"z", "app.wireframe"}, {"j", "app.skeleton"},
-	{"t", "app.textures"}, {"r", "app.turntable"}, {"l", "app.next-lighting"}, {"b", "app.next-background"},
-	{"space", "win.play"},
-};
 
 struct Window {
-	GtkWidget *window, *title, *stack, *spinner, *error_page;
-	/* The header's controls, shown only while a model is in view, since the other pages lead on with Open */
-	GtkWidget *view_switches, *view_choices;
-	/* The switches stand in the header in a wide window and fold into the view menu in a narrow one */
-	GtkWidget *switch_group, *view_menu_button;
-	GtkWidget *animation_bar, *animation_list, *timeline, *time_label, *duration_label, *play_button, *skeleton_button;
-	GSimpleAction *play_action;
+	GtkWidget *window, *stack, *spinner, *error_page;
+	/* The view beside the info panel, and the panel */
+	GtkWidget *split;
+	InfoPanel *info_panel;
+	Header header;
+	AnimationBar *animation_bar;
 	Viewer *viewer;
 	GFile *file;
 	GCancellable *loading;
-	/* The timeline is being moved by the animation and not by a drag, or held by the pointer */
-	gboolean is_following_time, is_timeline_held;
 	gboolean is_started;
 };
 
@@ -65,127 +57,6 @@ typedef struct {
 
 static gboolean has_noted_model;
 
-static const char *const LIGHTING_TITLES[LIGHTING_COUNT] = {
-	TEXT_LIGHT_STUDIO, TEXT_LIGHT_DAYLIGHT, TEXT_LIGHT_HEADLIGHT, TEXT_LIGHT_FLAT,
-};
-static const char *const BACKGROUND_TITLES[BACKGROUND_COUNT] = {
-	TEXT_BACKGROUND_BLACK, TEXT_BACKGROUND_MIDNIGHT, TEXT_BACKGROUND_CHARCOAL, TEXT_BACKGROUND_STUDIO,
-	TEXT_BACKGROUND_LIGHT,
-};
-
-
-static void update_time_label(Window *window, float time) {
-	g_autofree char *text = g_strdup_printf(TEXT_TIME, time);
-	gtk_label_set_text(GTK_LABEL(window->time_label), text);
-}
-
-
-/* The time label stays as wide as the longest time, so the bar stays still while the animation plays, and the
- * digits all take the same width */
-static void show_duration(Window *window, float duration) {
-	g_autofree char *longest = g_strdup_printf(TEXT_TIME, duration);
-	gtk_label_set_width_chars(GTK_LABEL(window->time_label), (int)g_utf8_strlen(longest, -1));
-	g_autofree char *text = g_strdup_printf(TEXT_DURATION, duration);
-	gtk_label_set_text(GTK_LABEL(window->duration_label), text);
-}
-
-
-static void follow_time(float time, gpointer data) {
-	Window *window = data;
-	/* The pointer holding the timeline sets the time itself, so the animation does not move the slider away */
-	if (window->is_timeline_held)
-		return;
-	window->is_following_time = TRUE;
-	gtk_range_set_value(GTK_RANGE(window->timeline), time);
-	window->is_following_time = FALSE;
-	update_time_label(window, time);
-}
-
-
-static void show_animation_range(Window *window) {
-	float duration = get_viewer_duration(window->viewer);
-	window->is_following_time = TRUE;
-	gtk_range_set_range(GTK_RANGE(window->timeline), 0, MAX(duration, TIMELINE_STEP));
-	gtk_range_set_value(GTK_RANGE(window->timeline), 0);
-	window->is_following_time = FALSE;
-	show_duration(window, duration);
-	update_time_label(window, 0);
-}
-
-
-static void move_timeline(GtkRange *range, Window *window) {
-	if (window->is_following_time)
-		return;
-	float time = (float)gtk_range_get_value(range);
-	seek_viewer(window->viewer, time);
-	update_time_label(window, time);
-}
-
-
-static void hold_timeline(Window *window) {
-	window->is_timeline_held = TRUE;
-}
-
-
-static void release_timeline(Window *window) {
-	window->is_timeline_held = FALSE;
-}
-
-
-static void choose_animation(GtkDropDown *list, GParamSpec *spec, Window *window) {
-	set_viewer_animation(window->viewer, gtk_drop_down_get_selected(list));
-	show_animation_range(window);
-}
-
-
-/* The action, the button's icon and the viewer always change together */
-static void show_playing(Window *window, gboolean is_playing) {
-	g_simple_action_set_state(window->play_action, g_variant_new_boolean(is_playing));
-	set_viewer_playing(window->viewer, is_playing);
-	gtk_button_set_icon_name(GTK_BUTTON(window->play_button),
-		is_playing ? "media-playback-pause-symbolic" : "media-playback-start-symbolic");
-}
-
-
-/* The bar's whole height, margins included, which the model is framed above */
-static int measure_animation_bar(Window *window) {
-	int height = 0;
-	gtk_widget_measure(window->animation_bar, GTK_ORIENTATION_VERTICAL, -1, NULL, &height, NULL, NULL);
-	return height;
-}
-
-
-/* The bar appears only for models that move, listing their animations when there are several */
-static void show_animations(Window *window, const Model *model) {
-	guint count = model ? model->animations->len : 0;
-	gtk_widget_set_visible(window->animation_bar, count > 0);
-	set_viewer_cover(window->viewer, count > 0 ? measure_animation_bar(window) : 0);
-	g_simple_action_set_enabled(window->play_action, count > 0);
-	show_playing(window, count > 0);
-	if (count == 0)
-		return;
-	g_autoptr(GtkStringList) names = gtk_string_list_new(NULL);
-	for (guint index = 0; index < count; index++)
-		gtk_string_list_append(names, g_array_index(model->animations, ModelAnimation, index).name);
-	gtk_drop_down_set_model(GTK_DROP_DOWN(window->animation_list), G_LIST_MODEL(names));
-	gtk_drop_down_set_selected(GTK_DROP_DOWN(window->animation_list), 0);
-	gtk_widget_set_visible(window->animation_list, count > 1);
-	show_animation_range(window);
-}
-
-
-/* The folder as people write it, with the home folder as ~ */
-static char *get_display_folder(GFile *file) {
-	g_autoptr(GFile) parent = g_file_get_parent(file);
-	g_autofree char *path = parent ? g_file_get_parse_name(parent) : g_strdup("");
-	const char *home = g_get_home_dir();
-	gsize home_length = strlen(home);
-	if (g_str_has_prefix(path, home) && (path[home_length] == G_DIR_SEPARATOR || path[home_length] == 0))
-		return g_strconcat(HOME_FOLDER_MARK, path + home_length, NULL);
-	return g_steal_pointer(&path);
-}
-
-
 /* Such as ~/.../tmp/models, which keeps the subtitle short enough to sit centred under the title */
 static char *shorten_folder(const char *folder) {
 	g_auto(GStrv) parts = g_strsplit(folder, G_DIR_SEPARATOR_S, -1);
@@ -199,29 +70,25 @@ static char *shorten_folder(const char *folder) {
 }
 
 
-/* The subtitle always names the model's folder, after the model's kind and size, or while the model loads, and the
- * title's tooltip names the whole folder */
+/* The subtitle always names the model's folder, first so a narrow window does not cut it off, and the title's tooltip
+ * names the whole folder */
 static void show_model_place(Window *window, const Model *model) {
-	g_autofree char *whole_folder = get_display_folder(window->file);
-	gtk_widget_set_tooltip_text(window->title, whole_folder);
+	g_autoptr(GFile) parent = g_file_get_parent(window->file);
+	g_autofree char *path = parent ? g_file_get_parse_name(parent) : g_strdup("");
+	g_autofree char *whole_folder = shorten_home_path(path);
+	gtk_widget_set_tooltip_text(window->header.title, whole_folder);
 	g_autofree char *folder = shorten_folder(whole_folder);
 	g_autofree char *triangles = model ? format_count(model->triangle_count) : NULL;
-	g_autofree char *place = model ? g_strdup_printf(TEXT_MODEL_SUMMARY, model->format, triangles, folder)
+	g_autofree char *place = model ? g_strdup_printf(TEXT_MODEL_SUMMARY, folder, triangles)
 		: window->loading ? g_strdup_printf(TEXT_LOADING, folder) : g_strdup(folder);
-	adw_window_title_set_subtitle(ADW_WINDOW_TITLE(window->title), place);
+	adw_window_title_set_subtitle(ADW_WINDOW_TITLE(window->header.title), place);
 }
 
 
 /* The view controls only show with the view, and fade with the page unless the page switches at once */
 static void show_page(Window *window, const char *name, GtkStackTransitionType transition) {
-	gboolean is_view = g_strcmp0(name, VIEW_PAGE) == 0;
-	GtkRevealerTransitionType fade = transition == GTK_STACK_TRANSITION_TYPE_NONE ? GTK_REVEALER_TRANSITION_TYPE_NONE
-		: GTK_REVEALER_TRANSITION_TYPE_CROSSFADE;
-	GtkWidget *controls[] = {window->view_switches, window->view_choices};
-	for (guint index = 0; index < G_N_ELEMENTS(controls); index++) {
-		gtk_revealer_set_transition_type(GTK_REVEALER(controls[index]), fade);
-		gtk_revealer_set_reveal_child(GTK_REVEALER(controls[index]), is_view);
-	}
+	show_view_controls(&window->header, g_strcmp0(name, VIEW_PAGE) == 0,
+		transition != GTK_STACK_TRANSITION_TYPE_NONE);
 	gtk_stack_set_visible_child_full(GTK_STACK(window->stack), name, transition);
 }
 
@@ -259,10 +126,11 @@ static void finish_loading(GObject *source, GAsyncResult *result, gpointer data)
 	if (!has_noted_model)
 		note_startup_moment("Model read");
 	has_noted_model = TRUE;
-	gtk_widget_set_sensitive(window->skeleton_button, model->has_skeleton);
+	gtk_widget_set_sensitive(window->header.skeleton_button, model->has_skeleton);
 	show_model_place(window, model);
 	show_viewer_model(window->viewer, model);
-	show_animations(window, model);
+	show_animations(window->animation_bar, model);
+	show_model_info(window->info_panel, model);
 	gtk_widget_grab_focus(get_viewer_widget(window->viewer));
 }
 
@@ -300,10 +168,11 @@ void open_window_file(Window *window, GFile *file) {
 	g_set_object(&window->file, file);
 	window->is_started = TRUE;
 	g_autofree char *name = g_file_get_basename(file);
-	adw_window_title_set_title(ADW_WINDOW_TITLE(window->title), name);
+	adw_window_title_set_title(ADW_WINDOW_TITLE(window->header.title), name);
 	gtk_window_set_title(GTK_WINDOW(window->window), name);
 	show_viewer_model(window->viewer, NULL);
-	show_animations(window, NULL);
+	show_animations(window->animation_bar, NULL);
+	show_model_info(window->info_panel, NULL);
 	gtk_widget_set_visible(window->spinner, TRUE);
 	show_page(window, VIEW_PAGE, gtk_stack_get_transition_type(GTK_STACK(window->stack)));
 	window->loading = g_cancellable_new();
@@ -370,248 +239,35 @@ static void frame_model(GSimpleAction *action, GVariant *parameter, gpointer dat
 }
 
 
-static void change_playing(GSimpleAction *action, GVariant *value, gpointer data) {
-	show_playing(data, g_variant_get_boolean(value));
-}
-
-
 static void add_actions(Window *window) {
 	static const GActionEntry ENTRIES[] = {
 		{"open", choose_files, NULL, NULL, NULL, {0}},
 		{"frame", frame_model, NULL, NULL, NULL, {0}},
-		{"play", NULL, NULL, "false", change_playing, {0}},
 	};
-	GActionMap *map = G_ACTION_MAP(window->window);
-	g_action_map_add_action_entries(map, ENTRIES, G_N_ELEMENTS(ENTRIES), window);
-	window->play_action = G_SIMPLE_ACTION(g_action_map_lookup_action(map, "play"));
-	g_simple_action_set_enabled(window->play_action, FALSE);
+	g_action_map_add_action_entries(G_ACTION_MAP(window->window), ENTRIES, G_N_ELEMENTS(ENTRIES), window);
 }
 
 
-/* The view takes these keys while it has the focus, which a click on it gives, so a focused button or a dialog
- * keeps its own keys, such as Space pressing a button */
-static void add_view_keys(GtkWidget *view) {
-	GtkEventController *keys = gtk_shortcut_controller_new();
-	for (guint index = 0; index < G_N_ELEMENTS(VIEW_KEYS); index++)
-		gtk_shortcut_controller_add_shortcut(GTK_SHORTCUT_CONTROLLER(keys), gtk_shortcut_new(
-			gtk_shortcut_trigger_parse_string(VIEW_KEYS[index].key), gtk_named_action_new(VIEW_KEYS[index].action)));
-	gtk_widget_add_controller(view, keys);
-	gtk_widget_set_focusable(view, TRUE);
+static void follow_time(float time, gpointer data) {
+	Window *window = data;
+	follow_animation_time(window->animation_bar, time);
 }
 
 
-static GMenu *create_choice_menu(const char *action, const char *const *names, const char *const *titles, int count) {
-	GMenu *menu = g_menu_new();
-	for (int index = 0; index < count; index++) {
-		g_autofree char *detailed = g_strdup_printf("app.%s::%s", action, names[index]);
-		g_menu_append(menu, titles[index], detailed);
-	}
-	return menu;
+/* A click beside a panel that lies over the view closes the panel, which turns its switch off too */
+static void notice_panel(AdwOverlaySplitView *split, GParamSpec *spec, gpointer data) {
+	set_view_switch(&get_view_options()->shows_info, adw_overlay_split_view_get_show_sidebar(split));
 }
 
 
-static const char *find_view_key(const char *action) {
-	for (guint index = 0; index < G_N_ELEMENTS(VIEW_KEYS); index++)
-		if (g_strcmp0(VIEW_KEYS[index].action, action) == 0)
-			return VIEW_KEYS[index].key;
-	return NULL;
-}
-
-
-/* A view action's menu item shows the action's key, as items with application shortcuts do */
-static void append_view_item(GMenu *menu, const char *label, const char *action) {
-	g_autoptr(GMenuItem) item = g_menu_item_new(label, action);
-	const char *key = find_view_key(action);
-	if (key)
-		g_menu_item_set_attribute(item, ACCEL_ATTRIBUTE, "s", key);
-	g_menu_append_item(menu, item);
-}
-
-
-static GMenu *create_view_menu(void) {
-	GMenu *view = g_menu_new();
-	append_view_item(view, TEXT_GRID, "app.grid");
-	append_view_item(view, TEXT_WIREFRAME, "app.wireframe");
-	append_view_item(view, TEXT_SKELETON, "app.skeleton");
-	append_view_item(view, TEXT_TEXTURES, "app.textures");
-	append_view_item(view, TEXT_TURNTABLE, "app.turntable");
-	return view;
-}
-
-
-/* Lighting and background share one button, each list of choices under a heading */
-static GMenu *create_look_menu(GMenuModel *lighting, GMenuModel *backgrounds) {
-	GMenu *looks = g_menu_new();
-	g_menu_append_section(looks, TEXT_LIGHTING, lighting);
-	g_menu_append_section(looks, TEXT_BACKGROUND, backgrounds);
-	return looks;
-}
-
-
-/* Laid out as Crimson Code's menu, the everyday commands first, then how the model is seen, then the program */
-static GMenu *create_main_menu(GMenuModel *view, GMenuModel *lighting, GMenuModel *backgrounds) {
-	g_autoptr(GMenu) everyday = g_menu_new();
-	g_menu_append(everyday, TEXT_OPEN, "win.open");
-	g_autoptr(GMenu) submenus = g_menu_new();
-	append_view_item(submenus, TEXT_FRAME, "win.frame");
-	g_menu_append_submenu(submenus, TEXT_VIEW, view);
-	g_menu_append_submenu(submenus, TEXT_LIGHTING, lighting);
-	g_menu_append_submenu(submenus, TEXT_BACKGROUND, backgrounds);
-	g_autoptr(GMenu) program = g_menu_new();
-	g_menu_append(program, TEXT_SETTINGS, "app.settings");
-	g_menu_append(program, TEXT_ABOUT, "app.about");
-	g_menu_append(program, TEXT_QUIT, "app.quit");
-	GMenu *menu = g_menu_new();
-	g_menu_append_section(menu, NULL, G_MENU_MODEL(everyday));
-	g_menu_append_section(menu, NULL, G_MENU_MODEL(submenus));
-	g_menu_append_section(menu, NULL, G_MENU_MODEL(program));
-	return menu;
-}
-
-
-static GtkWidget *create_menu_button(const char *icon, const char *tooltip, GMenuModel *menu) {
-	GtkWidget *button = gtk_menu_button_new();
-	gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(button), icon);
-	gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(button), menu);
-	gtk_widget_set_tooltip_text(button, tooltip);
-	return button;
-}
-
-
-static GtkWidget *create_button(const char *icon, const char *tooltip, const char *action) {
-	GtkWidget *button = gtk_button_new_from_icon_name(icon);
-	gtk_widget_set_tooltip_text(button, tooltip);
-	gtk_actionable_set_action_name(GTK_ACTIONABLE(button), action);
-	return button;
-}
-
-
-static GtkWidget *create_toggle(const char *icon, const char *tooltip, const char *action) {
-	GtkWidget *button = gtk_toggle_button_new();
-	gtk_button_set_icon_name(GTK_BUTTON(button), icon);
-	gtk_widget_set_tooltip_text(button, tooltip);
-	gtk_actionable_set_action_name(GTK_ACTIONABLE(button), action);
-	return button;
-}
-
-
-/* Controls that belong together sit close, and groups keep the header's wider gap between them */
-static GtkWidget *create_group(GtkWidget *const *controls, guint count) {
-	GtkWidget *group = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, SPACING_HAIRLINE);
-	for (guint index = 0; index < count; index++)
-		gtk_box_append(GTK_BOX(group), controls[index]);
-	return group;
-}
-
-
-/* The view controls fade as long as the pages do, so both arrive together */
-static GtkWidget *create_view_controls(Window *window, GtkWidget *child) {
-	GtkWidget *revealer = gtk_revealer_new();
-	gtk_revealer_set_transition_duration(GTK_REVEALER(revealer),
-		gtk_stack_get_transition_duration(GTK_STACK(window->stack)));
-	gtk_revealer_set_child(GTK_REVEALER(revealer), child);
-	return revealer;
-}
-
-
-/* What the model shows sits by Open, and the camera, lighting and backdrop sit by the menu */
-static GtkWidget *create_header(Window *window) {
-	GtkWidget *header = adw_header_bar_new();
-	window->title = adw_window_title_new(TEXT_APPLICATION_NAME, NULL);
-	adw_header_bar_set_title_widget(ADW_HEADER_BAR(header), window->title);
-	GtkWidget *open = gtk_button_new_with_label(TEXT_OPEN);
-	gtk_widget_set_tooltip_text(open, TEXT_OPEN_TOOLTIP);
-	gtk_actionable_set_action_name(GTK_ACTIONABLE(open), "win.open");
-	/* The skeleton switch is the same for every window, but only a model with a skeleton can show one */
-	window->skeleton_button = create_toggle("crimson-skeleton-symbolic", TEXT_SKELETON_TOOLTIP, "app.skeleton");
-	gtk_widget_set_sensitive(window->skeleton_button, FALSE);
-	GtkWidget *const shown[] = {
-		create_toggle("crimson-grid-symbolic", TEXT_GRID_TOOLTIP, "app.grid"),
-		create_toggle("crimson-wireframe-symbolic", TEXT_WIREFRAME_TOOLTIP, "app.wireframe"),
-		window->skeleton_button,
-		create_toggle("crimson-textures-symbolic", TEXT_TEXTURES_TOOLTIP, "app.textures"),
-	};
-	g_autoptr(GMenu) view = create_view_menu();
-	window->switch_group = create_group(shown, G_N_ELEMENTS(shown));
-	window->view_menu_button = create_menu_button("view-reveal-symbolic", TEXT_VIEW_TOOLTIP, G_MENU_MODEL(view));
-	gtk_widget_set_visible(window->view_menu_button, FALSE);
-	GtkWidget *switches = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, SPACING_NORMAL);
-	gtk_box_append(GTK_BOX(switches), open);
-	gtk_box_append(GTK_BOX(switches), window->switch_group);
-	gtk_box_append(GTK_BOX(switches), window->view_menu_button);
-	window->view_switches = create_view_controls(window, switches);
-	adw_header_bar_pack_start(ADW_HEADER_BAR(header), window->view_switches);
-	g_autoptr(GMenu) lighting = create_choice_menu("lighting", LIGHTING_NAMES, LIGHTING_TITLES, LIGHTING_COUNT);
-	g_autoptr(GMenu) backgrounds = create_choice_menu("background", BACKGROUND_NAMES, BACKGROUND_TITLES,
-		BACKGROUND_COUNT);
-	g_autoptr(GMenu) looks = create_look_menu(G_MENU_MODEL(lighting), G_MENU_MODEL(backgrounds));
-	g_autoptr(GMenu) menu = create_main_menu(G_MENU_MODEL(view), G_MENU_MODEL(lighting), G_MENU_MODEL(backgrounds));
-	adw_header_bar_pack_end(ADW_HEADER_BAR(header), create_menu_button("open-menu-symbolic", TEXT_MENU,
-		G_MENU_MODEL(menu)));
-	GtkWidget *const camera[] = {
-		create_button("crimson-frame-symbolic", TEXT_FRAME_TOOLTIP, "win.frame"),
-		create_toggle("crimson-turntable-symbolic", TEXT_TURNTABLE_TOOLTIP, "app.turntable"),
-	};
-	GtkWidget *choices = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, SPACING_NORMAL);
-	gtk_box_append(GTK_BOX(choices), create_group(camera, G_N_ELEMENTS(camera)));
-	gtk_box_append(GTK_BOX(choices), create_menu_button("crimson-look-symbolic", TEXT_LOOK_TOOLTIP,
-		G_MENU_MODEL(looks)));
-	window->view_choices = create_view_controls(window, choices);
-	gtk_widget_set_margin_end(window->view_choices, SPACING_SMALL);
-	adw_header_bar_pack_end(ADW_HEADER_BAR(header), window->view_choices);
-	return header;
-}
-
-
-/* Floating video player style controls along the bottom of the view */
-static GtkWidget *create_animation_bar(Window *window) {
-	window->play_button = create_toggle("media-playback-start-symbolic", TEXT_PLAY, "win.play");
-	gtk_widget_add_css_class(window->play_button, "circular");
-	gtk_widget_add_css_class(window->play_button, "play-button");
-	window->animation_list = gtk_drop_down_new(NULL, NULL);
-	gtk_widget_add_css_class(window->animation_list, "flat");
-	gtk_widget_set_tooltip_text(window->animation_list, TEXT_ANIMATION);
-	g_signal_connect(window->animation_list, "notify::selected", G_CALLBACK(choose_animation), window);
-	window->timeline = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 1, TIMELINE_STEP);
-	gtk_scale_set_draw_value(GTK_SCALE(window->timeline), FALSE);
-	gtk_widget_set_size_request(window->timeline, TIMELINE_WIDTH, -1);
-	gtk_accessible_update_property(GTK_ACCESSIBLE(window->timeline), GTK_ACCESSIBLE_PROPERTY_LABEL, TEXT_TIMELINE,
-		-1);
-	g_signal_connect(window->timeline, "value-changed", G_CALLBACK(move_timeline), window);
-	GtkGesture *hold = gtk_gesture_click_new();
-	gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(hold), GTK_PHASE_CAPTURE);
-	g_signal_connect_swapped(hold, "pressed", G_CALLBACK(hold_timeline), window);
-	g_signal_connect_swapped(hold, "stopped", G_CALLBACK(release_timeline), window);
-	g_signal_connect_swapped(hold, "released", G_CALLBACK(release_timeline), window);
-	gtk_widget_add_controller(window->timeline, GTK_EVENT_CONTROLLER(hold));
-	window->time_label = gtk_label_new(NULL);
-	gtk_label_set_xalign(GTK_LABEL(window->time_label), 1);
-	gtk_widget_add_css_class(window->time_label, "numeric");
-	window->duration_label = gtk_label_new(NULL);
-	gtk_widget_add_css_class(window->duration_label, "numeric");
-	gtk_widget_add_css_class(window->duration_label, "dimmed");
-	GtkWidget *times = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, SPACING_TIGHT);
-	gtk_widget_add_css_class(times, "animation-time");
-	gtk_box_append(GTK_BOX(times), window->time_label);
-	gtk_box_append(GTK_BOX(times), window->duration_label);
-	window->animation_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, SPACING_NORMAL);
-	gtk_widget_add_css_class(window->animation_bar, "toolbar");
-	gtk_widget_add_css_class(window->animation_bar, "osd");
-	gtk_widget_add_css_class(window->animation_bar, "animation-bar");
-	gtk_widget_set_halign(window->animation_bar, GTK_ALIGN_CENTER);
-	gtk_widget_set_valign(window->animation_bar, GTK_ALIGN_END);
-	gtk_box_append(GTK_BOX(window->animation_bar), window->play_button);
-	gtk_box_append(GTK_BOX(window->animation_bar), window->animation_list);
-	gtk_box_append(GTK_BOX(window->animation_bar), window->timeline);
-	gtk_box_append(GTK_BOX(window->animation_bar), times);
-	gtk_widget_set_visible(window->animation_bar, FALSE);
-	return window->animation_bar;
+static void show_panel_state(Window *window) {
+	adw_overlay_split_view_set_show_sidebar(ADW_OVERLAY_SPLIT_VIEW(window->split), get_view_options()->shows_info);
+	show_open_sections(window->info_panel);
 }
 
 
 static GtkWidget *create_view(Window *window) {
 	window->viewer = create_viewer(follow_time, window);
-	add_view_keys(get_viewer_widget(window->viewer));
 	GtkWidget *overlay = gtk_overlay_new();
 	gtk_overlay_set_child(GTK_OVERLAY(overlay), get_viewer_widget(window->viewer));
 	window->spinner = create_loading_spinner();
@@ -619,8 +275,41 @@ static GtkWidget *create_view(Window *window) {
 	gtk_widget_set_halign(window->spinner, GTK_ALIGN_CENTER);
 	gtk_widget_set_valign(window->spinner, GTK_ALIGN_CENTER);
 	gtk_overlay_add_overlay(GTK_OVERLAY(overlay), window->spinner);
-	gtk_overlay_add_overlay(GTK_OVERLAY(overlay), create_animation_bar(window));
-	return overlay;
+	window->animation_bar = create_animation_bar(window->viewer, G_ACTION_MAP(window->window));
+	place_animation_bar(window->animation_bar, GTK_OVERLAY(overlay));
+	GtkWidget *view = adw_breakpoint_bin_new();
+	gtk_widget_set_size_request(view, MINIMUM_WIDTH, MINIMUM_VIEW_HEIGHT);
+	adw_breakpoint_bin_set_child(ADW_BREAKPOINT_BIN(view), overlay);
+	AdwBreakpoint *narrow = adw_breakpoint_new(adw_breakpoint_condition_parse(NARROW_VIEW));
+	add_narrow_bar_layout(window->animation_bar, narrow);
+	adw_breakpoint_bin_add_breakpoint(ADW_BREAKPOINT_BIN(view), narrow);
+	return view;
+}
+
+
+static void play_clicked_animation(guint index, gpointer data) {
+	Window *window = data;
+	play_animation(window->animation_bar, index);
+	gtk_widget_grab_focus(get_viewer_widget(window->viewer));
+}
+
+
+static GtkWidget *create_split(Window *window) {
+	window->split = adw_overlay_split_view_new();
+	AdwOverlaySplitView *split = ADW_OVERLAY_SPLIT_VIEW(window->split);
+	adw_overlay_split_view_set_content(split, create_view(window));
+	window->info_panel = create_info_panel(get_current_animation(window->animation_bar), play_clicked_animation,
+		window);
+	adw_overlay_split_view_set_sidebar(split, get_info_panel_widget(window->info_panel));
+	adw_overlay_split_view_set_sidebar_position(split, GTK_PACK_END);
+	adw_overlay_split_view_set_min_sidebar_width(split, INFO_LEAST_WIDTH);
+	adw_overlay_split_view_set_max_sidebar_width(split, INFO_MOST_WIDTH);
+	/* The panel's own switch opens and closes it, and folding the window does not */
+	adw_overlay_split_view_set_pin_sidebar(split, TRUE);
+	show_panel_state(window);
+	add_view_keys(window->split);
+	g_signal_connect(split, "notify::show-sidebar", G_CALLBACK(notice_panel), NULL);
+	return window->split;
 }
 
 
@@ -654,10 +343,12 @@ static GtkWidget *create_content(Window *window) {
 	gtk_stack_add_named(GTK_STACK(window->stack), gtk_box_new(GTK_ORIENTATION_VERTICAL, 0), "blank");
 	gtk_stack_add_named(GTK_STACK(window->stack), create_empty_page(), "empty");
 	gtk_stack_add_named(GTK_STACK(window->stack), window->error_page, "error");
-	gtk_stack_add_named(GTK_STACK(window->stack), create_view(window), VIEW_PAGE);
+	gtk_stack_add_named(GTK_STACK(window->stack), create_split(window), VIEW_PAGE);
 	gtk_stack_set_visible_child_name(GTK_STACK(window->stack), "blank");
+	create_header(&window->header, get_viewer_widget(window->viewer),
+		gtk_stack_get_transition_duration(GTK_STACK(window->stack)));
 	GtkWidget *toolbar = adw_toolbar_view_new();
-	adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar), create_header(window));
+	adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar), window->header.bar);
 	adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), window->stack);
 	return toolbar;
 }
@@ -677,24 +368,33 @@ static gboolean close_window(GtkWindow *gtk_window, Window *window) {
 }
 
 
-static void free_window(gpointer data) {
-	Window *window = data;
+/* A file dialog can keep a closed window's data for a while, and its widgets are gone by then */
+static void stop_loading(Window *window) {
 	if (window->loading)
 		g_cancellable_cancel(window->loading);
+}
+
+
+static void free_window(gpointer data) {
+	Window *window = data;
 	g_clear_object(&window->loading);
 	g_clear_object(&window->file);
+	free_animation_bar(window->animation_bar);
+	free_info_panel(window->info_panel);
 	free_viewer(window->viewer);
 	g_free(window);
 }
 
 
-/* A narrow window keeps the title readable by folding the view switches into one menu and shortening the timeline */
-static void add_narrow_layout(Window *window) {
-	AdwBreakpoint *narrow = adw_breakpoint_new(adw_breakpoint_condition_parse(NARROW_WINDOW));
-	adw_breakpoint_add_setters(narrow, G_OBJECT(window->switch_group), "visible", FALSE,
-		G_OBJECT(window->view_menu_button), "visible", TRUE,
-		G_OBJECT(window->timeline), "width-request", NARROW_TIMELINE_WIDTH, NULL);
-	adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(window->window), narrow);
+/* Only the last breakpoint that fits applies, so the small one repeats what the narrow one does */
+static void add_narrow_layouts(Window *window) {
+	const char *const conditions[] = {NARROW_WINDOW, SMALL_WINDOW};
+	for (guint index = 0; index < G_N_ELEMENTS(conditions); index++) {
+		AdwBreakpoint *breakpoint = adw_breakpoint_new(adw_breakpoint_condition_parse(conditions[index]));
+		add_narrow_header_layout(&window->header, breakpoint, g_strcmp0(conditions[index], SMALL_WINDOW) == 0);
+		adw_breakpoint_add_setters(breakpoint, G_OBJECT(window->split), "collapsed", TRUE, NULL);
+		adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(window->window), breakpoint);
+	}
 	gtk_widget_set_size_request(window->window, MINIMUM_WIDTH, MINIMUM_HEIGHT);
 }
 
@@ -710,10 +410,11 @@ Window *create_window(GtkApplication *application) {
 	apply_window_geometry(GTK_WINDOW(window->window), &geometry);
 	add_actions(window);
 	adw_application_window_set_content(ADW_APPLICATION_WINDOW(window->window), create_content(window));
-	add_narrow_layout(window);
+	add_narrow_layouts(window);
 	add_viewer_keys(window->viewer, window->window);
 	add_file_drop(window->window, open_dropped_files, window);
 	g_signal_connect(window->window, "close-request", G_CALLBACK(close_window), window);
+	g_signal_connect_swapped(window->window, "destroy", G_CALLBACK(stop_loading), window);
 	return window;
 }
 
@@ -737,6 +438,7 @@ void show_window_start(Window *window) {
 }
 
 
-void redraw_window(Window *window) {
+void refresh_window(Window *window) {
 	redraw_viewer(window->viewer);
+	show_panel_state(window);
 }

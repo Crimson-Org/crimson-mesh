@@ -40,18 +40,18 @@ static void open_files(GApplication *application, GFile **files, int count, cons
 }
 
 
-/* The view options are the same in every window, so each one draws again after a change */
-static void redraw_windows(gpointer application) {
+/* The view options are the same in every window, so each one follows a change */
+static void refresh_windows(gpointer application) {
 	for (GList *item = gtk_application_get_windows(application); item; item = item->next) {
 		Window *window = g_object_get_data(G_OBJECT(item->data), "window");
 		if (window)
-			redraw_window(window);
+			refresh_window(window);
 	}
 }
 
 
 static void start_up(GApplication *application) {
-	add_view_actions(GTK_APPLICATION(application), redraw_windows, application);
+	add_view_actions(GTK_APPLICATION(application), refresh_windows, application);
 }
 
 

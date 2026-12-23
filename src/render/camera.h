@@ -12,9 +12,11 @@ typedef struct {
 	float scale;
 } Camera;
 
-/* Looks at the box from the front right and a little above, as close as the view allows, given the view's width to
- * height ratio and the share of the view's height left open above a covered bottom */
-void frame_camera(Camera *camera, Vector3 minimum, Vector3 maximum, float aspect, float open_share);
+/* Turns to look from the front right and a little above */
+void frame_camera(Camera *camera);
+/* Aims at the box and backs off until it fits a framed camera's view, given the view's width to height ratio and the
+ * share of the view's height left open above a covered bottom. A camera that turned since keeps its angle */
+void fit_camera(Camera *camera, Vector3 minimum, Vector3 maximum, float aspect, float open_share);
 Vector3 get_camera_eye(const Camera *camera);
 /* The direction the eye looks, and the screen's right and up directions in the world */
 void get_camera_axes(const Camera *camera, Vector3 *forward, Vector3 *right, Vector3 *up);

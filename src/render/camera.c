@@ -30,16 +30,22 @@ static Vector3 get_box_corner(Vector3 minimum, Vector3 maximum, int corner) {
 }
 
 
-/* The eye backs off until every corner of the box is inside the view, seen from the framing angle, so a long model
- * fills the width and a tall one the height */
-void frame_camera(Camera *camera, Vector3 minimum, Vector3 maximum, float aspect, float open_share) {
-	Vector3 size = subtract_vectors(maximum, minimum);
-	camera->target = scale_vector(add_vectors(minimum, maximum), 0.5f);
+void frame_camera(Camera *camera) {
 	camera->yaw = (float)FRAME_YAW;
 	camera->pitch = (float)FRAME_PITCH;
+}
+
+
+/* The eye backs off until every corner of the box is inside the view, seen from the framing angle, so a long model
+ * fills the width and a tall one the height, and a turning camera keeps one distance */
+void fit_camera(Camera *camera, Vector3 minimum, Vector3 maximum, float aspect, float open_share) {
+	Vector3 size = subtract_vectors(maximum, minimum);
+	camera->target = scale_vector(add_vectors(minimum, maximum), 0.5f);
 	camera->scale = fmaxf(get_vector_length(size) / 2, SMALLEST_SIZE) * 2;
+	Camera framing = *camera;
+	frame_camera(&framing);
 	Vector3 forward, right, up;
-	get_camera_axes(camera, &forward, &right, &up);
+	get_camera_axes(&framing, &forward, &right, &up);
 	float reach = tanf((float)FIELD_OF_VIEW / 2) * FRAME_FILL;
 	float reach_up = reach * open_share;
 	float reach_side = reach * aspect;

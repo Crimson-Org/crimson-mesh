@@ -10,8 +10,89 @@
 	margin-right: var(--spacing-small);
 }
 
+/* The search field keeps clear of the list's round corners */
+.animation-search {
+	margin: var(--spacing-small);
+	margin-bottom: 0;
+}
+
+/* The model behind a long list would show through it and make the names hard to read */
+.animation-list > contents {
+	background-color: rgb(16 16 18);
+}
+
+/* The row the pointer or the keyboard is on, which a click or Enter picks */
+.animation-list row:selected {
+	background-color: alpha(currentColor, 0.12);
+}
+
 /* The timeline's own end padding would leave wider gaps around it than between the other controls */
 .animation-bar scale {
 	padding-left: 0;
 	padding-right: 0;
+}
+
+/* The info panel's sections each have a title on a plate, with the lines on the panel's own colour below it */
+.info-list {
+	background: none;
+	padding-bottom: var(--spacing-normal);
+}
+
+.info-list > row {
+	padding: 0 var(--spacing-normal);
+}
+
+.info-list treeexpander {
+	border-spacing: var(--spacing-tight);
+	padding: var(--spacing-tight) var(--spacing-small);
+}
+
+.info-list treeexpander.info-title {
+	margin-top: var(--spacing-snug);
+	padding: var(--spacing-small);
+	border-radius: var(--spacing-small);
+	background-color: alpha(currentColor, 0.07);
+	font-weight: bold;
+}
+
+.info-list treeexpander.info-title:hover {
+	background-color: alpha(currentColor, 0.1);
+}
+
+/* Nothing opens here, so it does not look like the sections that do */
+.info-list treeexpander.info-empty {
+	background: none;
+	opacity: 0.5;
+}
+
+/* A click plays the animation, so its row answers the pointer, and the one in view stands out */
+.info-list treeexpander.info-animation {
+	border-radius: var(--spacing-small);
+}
+
+.info-list treeexpander.info-animation:hover {
+	background-color: alpha(currentColor, 0.07);
+}
+
+.info-list treeexpander.info-current {
+	background-color: alpha(currentColor, 0.12);
+	font-weight: bold;
+}
+
+/* Bones lie many levels deep, and wider steps would push their names out of the panel */
+.info-list indent {
+	-gtk-icon-size: var(--spacing-tight);
+}
+
+/* The last one before the text stands where other rows have their arrow, and is as wide */
+.info-list indent:nth-last-child(2) {
+	-gtk-icon-size: 16px;
+}
+
+.info-value {
+	opacity: 0.75;
+}
+
+.info-copy {
+	margin: var(--spacing-normal);
 }

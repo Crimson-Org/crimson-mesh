@@ -8,6 +8,7 @@
 #include <gdk/gdk.h>
 #include <string.h>
 
+#include "common/text/paths.h"
 #include "lang/en.h"
 #include "model/model.h"
 #include "model/animation.h"
@@ -26,9 +27,26 @@
 #define MAXIMUM_TEXTURE_PIXELS (8192 * 8192)
 /* The header is fed in pieces this large until it tells the picture's size */
 #define PROBE_CHUNK_BYTES (64 * 1024)
+/* The highlight of a perfectly smooth material, beside surfaces that shine in full at 1 */
+#define STRONGEST_SHINE 0.25f
+
+static const ModelMaterial PLAIN_MATERIAL = {.colour = {1, 1, 1, 1}, .texture = -1};
 
 /* Assimp keeps the last error in one string for every thread, so imports take turns */
 static GMutex import_lock;
+
+
+/* The name a part has in the file, or a numbered one such as "Mesh 3" */
+static char *get_part_name(const struct aiString *name, const char *numbered, guint index) {
+	return name->length ? g_strndup(name->data, name->length) : g_strdup_printf(numbered, index + 1);
+}
+
+
+/* The file's name at the end of a texture path, which exporters often write with Windows separators */
+static char *get_texture_file_name(const char *path) {
+	g_autofree char *local = g_strdelimit(g_strdup(path), "\\", '/');
+	return g_path_get_basename(local);
+}
 
 
 /* Assimp stores matrices row after row, and OpenGL reads them column after column */
@@ -193,9 +211,18 @@ static gboolean read_texture_file(GFile *folder, const char *path, ModelTexture 
 		local);
 	if (decode_texture_file(file, pixels))
 		return TRUE;
-	g_autofree char *name = g_path_get_basename(local);
+	g_autofree char *name = get_texture_file_name(path);
 	g_autoptr(GFile) nearby = g_file_get_child(folder, name);
 	return decode_texture_file(nearby, pixels);
+}
+
+
+/* An embedded texture's path is only its number, and its own name is there when the exporter kept it */
+static char *get_texture_name(const struct aiTexture *embedded, const char *path, guint index) {
+	if (!embedded)
+		return get_texture_file_name(path);
+	g_autofree char *name = get_part_name(&embedded->mFilename, TEXT_TEXTURE_NUMBERED, index);
+	return get_texture_file_name(name);
 }
 
 
@@ -210,6 +237,7 @@ static int add_texture(Model *model, GHashTable *paths, const struct aiScene *sc
 	int index = -1;
 	if (is_read) {
 		index = (int)model->textures->len;
+		pixels.name = get_texture_name(embedded, path, model->textures->len);
 		g_array_append_val(model->textures, pixels);
 	} else {
 		g_message("Texture %s could not be read", path);
@@ -219,17 +247,33 @@ static int add_texture(Model *model, GHashTable *paths, const struct aiScene *sc
 }
 
 
-static int find_material_texture(Model *model, GHashTable *paths, const struct aiScene *scene, GFile *folder,
-	const struct aiMaterial *material) {
+static void add_material_texture(Model *model, GHashTable *paths, const struct aiScene *scene, GFile *folder,
+	const struct aiMaterial *source, ModelMaterial *material) {
 	static const enum aiTextureType TYPES[] = {aiTextureType_BASE_COLOR, aiTextureType_DIFFUSE};
 	for (guint type = 0; type < G_N_ELEMENTS(TYPES); type++) {
-		if (aiGetMaterialTextureCount(material, TYPES[type]) == 0)
+		if (aiGetMaterialTextureCount(source, TYPES[type]) == 0)
 			continue;
 		struct aiString path;
-		if (aiGetMaterialTexture(material, TYPES[type], 0, &path, NULL, NULL, NULL, NULL, NULL, NULL) == aiReturn_SUCCESS)
-			return add_texture(model, paths, scene, folder, path.data);
+		if (aiGetMaterialTexture(source, TYPES[type], 0, &path, NULL, NULL, NULL, NULL, NULL, NULL) != aiReturn_SUCCESS)
+			continue;
+		material->texture = add_texture(model, paths, scene, folder, path.data);
+		material->texture_name = material->texture >= 0
+			? g_strdup(g_array_index(model->textures, ModelTexture, material->texture).name)
+			: get_texture_name(aiGetEmbeddedTexture(scene, path.data), path.data, model->textures->len);
+		return;
 	}
-	return -1;
+}
+
+
+/* Only a material whose file calls it smoother than fully rough gets highlights, since most exporters leave a plain
+ * model without a word on it */
+static float get_material_shine(const struct aiMaterial *material) {
+	float roughness = 1;
+	unsigned int count = 1;
+	if (aiGetMaterialFloatArray(material, AI_MATKEY_ROUGHNESS_FACTOR, &roughness, &count) != aiReturn_SUCCESS)
+		return 0;
+	float smoothness = 1 - CLAMP(roughness, 0, 1);
+	return smoothness * smoothness * STRONGEST_SHINE;
 }
 
 
@@ -237,7 +281,10 @@ static void add_materials(Model *model, const struct aiScene *scene, GFile *fold
 	g_autoptr(GHashTable) paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	for (guint index = 0; index < scene->mNumMaterials; index++) {
 		const struct aiMaterial *source = scene->mMaterials[index];
-		ModelMaterial material = {{1, 1, 1, 1}, -1};
+		ModelMaterial material = PLAIN_MATERIAL;
+		struct aiString name = {0};
+		aiGetMaterialString(source, AI_MATKEY_NAME, &name);
+		material.name = get_part_name(&name, TEXT_MATERIAL_NUMBERED, index);
 		struct aiColor4D colour;
 		if (aiGetMaterialColor(source, AI_MATKEY_BASE_COLOR, &colour) == aiReturn_SUCCESS
 			|| aiGetMaterialColor(source, AI_MATKEY_COLOR_DIFFUSE, &colour) == aiReturn_SUCCESS)
@@ -246,11 +293,13 @@ static void add_materials(Model *model, const struct aiScene *scene, GFile *fold
 		unsigned int count = 1;
 		if (aiGetMaterialFloatArray(source, AI_MATKEY_OPACITY, &opacity, &count) == aiReturn_SUCCESS)
 			material.colour[ALPHA_CHANNEL] *= opacity;
-		material.texture = find_material_texture(model, paths, scene, folder, source);
+		material.shine = get_material_shine(source);
+		add_material_texture(model, paths, scene, folder, source, &material);
 		g_array_append_val(model->materials, material);
 	}
 	if (model->materials->len == 0) {
-		ModelMaterial plain = {{1, 1, 1, 1}, -1};
+		ModelMaterial plain = PLAIN_MATERIAL;
+		plain.name = g_strdup_printf(TEXT_MATERIAL_NUMBERED, 1u);
 		g_array_append_val(model->materials, plain);
 	}
 }
@@ -321,9 +370,11 @@ static void add_mesh_edges(ModelMesh *mesh) {
 
 static void add_mesh(Model *model, GHashTable *names, GHashTable *places, const struct aiMesh *source) {
 	ModelMesh mesh = {0};
+	mesh.name = get_part_name(&source->mName, TEXT_MESH_NUMBERED, model->meshes->len);
 	mesh.vertex_count = source->mNumVertices;
 	mesh.vertices = g_new0(ModelVertex, mesh.vertex_count);
 	mesh.material = MIN(source->mMaterialIndex, model->materials->len - 1);
+	g_array_index(model->materials, ModelMaterial, mesh.material).is_used = TRUE;
 	for (guint index = 0; index < mesh.vertex_count; index++) {
 		ModelVertex *vertex = &mesh.vertices[index];
 		memcpy(vertex->position, &source->mVertices[index], sizeof(vertex->position));
@@ -358,8 +409,7 @@ static void add_animations(Model *model, GHashTable *names, const struct aiScene
 		const struct aiAnimation *source = scene->mAnimations[index];
 		double ticks = source->mTicksPerSecond > 0 ? source->mTicksPerSecond : DEFAULT_TICKS_PER_SECOND;
 		ModelAnimation animation = {0};
-		animation.name = source->mName.length ? g_strndup(source->mName.data, source->mName.length)
-			: g_strdup_printf("Animation %u", index + 1);
+		animation.name = get_part_name(&source->mName, TEXT_ANIMATION_NUMBERED, index);
 		animation.duration = (float)(source->mDuration / ticks);
 		animation.channels = g_new0(ModelChannel, source->mNumChannels);
 		for (guint channel = 0; channel < source->mNumChannels; channel++) {
@@ -462,6 +512,18 @@ static void mark_bones(Model *model) {
 }
 
 
+static void add_file_details(Model *model, GFile *folder, GFile *file) {
+	g_autofree char *path = g_file_get_path(folder);
+	model->folder = shorten_home_path(path);
+	g_autoptr(GFileInfo) info = g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_SIZE ","
+		G_FILE_ATTRIBUTE_TIME_MODIFIED, G_FILE_QUERY_INFO_NONE, NULL, NULL);
+	if (!info)
+		return;
+	model->file_size = g_file_info_get_size(info);
+	model->changed = g_file_info_get_modification_date_time(info);
+}
+
+
 static Model *create_model(void) {
 	Model *model = g_new0(Model, 1);
 	model->meshes = g_array_new(FALSE, TRUE, sizeof(ModelMesh));
@@ -512,10 +574,8 @@ static Model *read_model(GFile *file, GCancellable *cancellable, GError **error)
 	add_animations(model, names, scene);
 	mark_bones(model);
 	measure_bounds(model);
-	/* The format comes from the file's own name, as a folder name may hold a dot too */
-	g_autofree char *name = g_path_get_basename(path);
-	const char *extension = strrchr(name, '.');
-	model->format = g_ascii_strup(extension ? extension + 1 : "", -1);
+	add_file_details(model, folder, file);
+	model->name = g_path_get_basename(path);
 	aiReleaseImport(scene);
 	return model;
 }
@@ -549,12 +609,21 @@ Model *finish_loading_model(GAsyncResult *result, GError **error) {
 void free_model(Model *model) {
 	for (guint index = 0; index < model->meshes->len; index++) {
 		ModelMesh *mesh = &g_array_index(model->meshes, ModelMesh, index);
+		g_free(mesh->name);
 		g_free(mesh->vertices);
 		g_free(mesh->indices);
 		g_free(mesh->edges);
 	}
-	for (guint index = 0; index < model->textures->len; index++)
-		g_bytes_unref(g_array_index(model->textures, ModelTexture, index).pixels);
+	for (guint index = 0; index < model->materials->len; index++) {
+		ModelMaterial *material = &g_array_index(model->materials, ModelMaterial, index);
+		g_free(material->name);
+		g_free(material->texture_name);
+	}
+	for (guint index = 0; index < model->textures->len; index++) {
+		ModelTexture *texture = &g_array_index(model->textures, ModelTexture, index);
+		g_free(texture->name);
+		g_bytes_unref(texture->pixels);
+	}
 	for (guint index = 0; index < model->nodes->len; index++) {
 		ModelNode *node = &g_array_index(model->nodes, ModelNode, index);
 		g_free(node->name);
@@ -576,7 +645,9 @@ void free_model(Model *model) {
 	g_array_unref(model->nodes);
 	g_array_unref(model->joints);
 	g_array_unref(model->animations);
-	g_free(model->format);
+	g_free(model->name);
+	g_free(model->folder);
+	g_clear_pointer(&model->changed, g_date_time_unref);
 	g_free(model);
 }
 

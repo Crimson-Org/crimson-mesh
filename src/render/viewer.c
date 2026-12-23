@@ -21,6 +21,8 @@
 #define TURNTABLE_SPEED 0.6f
 /* A long frame, such as after the window was hidden, moves no further than this */
 #define LONGEST_STEP 0.1f
+/* A cover over nearly the whole view, in a tiny window, still leaves the model this share of the height */
+#define LEAST_OPEN_SHARE 0.2f
 /* Touchpads scroll in pixels, and this many make one wheel click */
 #define PIXELS_PER_STEP 40.0
 #define MICROSECONDS 1e6f
@@ -59,8 +61,10 @@ struct Viewer {
 	gint64 last_frame;
 	ViewerTimeChanged time_changed;
 	gpointer data;
-	/* Pixels of the view's bottom under something else, such as the animation bar */
-	int cover;
+	/* What lies over the view's bottom, such as the animation bar */
+	GtkWidget *cover;
+	/* The camera follows the model's box and the view's size until the user moves it */
+	gboolean is_framed;
 };
 
 
@@ -86,6 +90,7 @@ static void fly(Viewer *viewer, float seconds) {
 	float right = (movement & MOVE_RIGHT ? 1.0f : 0.0f) - (movement & MOVE_LEFT ? 1.0f : 0.0f);
 	float up = (movement & MOVE_UP ? 1.0f : 0.0f) - (movement & MOVE_DOWN ? 1.0f : 0.0f);
 	fly_camera(&viewer->camera, forward * distance, right * distance, up * distance);
+	viewer->is_framed = FALSE;
 }
 
 
@@ -174,29 +179,21 @@ static void swap_models(Viewer *viewer) {
 }
 
 
-/* The share of the view's height above the cover, where the model is framed, and a view not laid out yet counts as a
- * square with an open bottom */
+/* The share of the view's height above the cover, which gets as much room above it as it has below */
 static float get_open_share(const Viewer *viewer) {
-	int height = gtk_widget_get_height(viewer->area);
-	return height > viewer->cover ? (float)(height - viewer->cover) / (float)height : 1;
-}
-
-
-static float get_viewer_aspect(const Viewer *viewer) {
-	int height = gtk_widget_get_height(viewer->area);
-	return height > 0 ? (float)gtk_widget_get_width(viewer->area) / (float)height : 1;
+	graphene_rect_t cover;
+	if (!viewer->cover || !gtk_widget_get_visible(viewer->cover)
+		|| !gtk_widget_compute_bounds(viewer->cover, viewer->area, &cover))
+		return 1;
+	float height = (float)gtk_widget_get_height(viewer->area);
+	float room_below = height - cover.origin.y - cover.size.height;
+	return CLAMP((cover.origin.y - room_below) / height, LEAST_OPEN_SHARE, 1);
 }
 
 
 /* The middle of the open space sits half the cover above the view's middle */
 static float get_viewer_lift(const Viewer *viewer) {
 	return 1 - get_open_share(viewer);
-}
-
-
-static void frame_model(Viewer *viewer) {
-	frame_camera(&viewer->camera, viewer->model->minimum, viewer->model->maximum, get_viewer_aspect(viewer),
-		get_open_share(viewer));
 }
 
 
@@ -211,6 +208,9 @@ static gboolean render_area(GtkGLArea *area, GdkGLContext *context, Viewer *view
 	int height = MAX(gtk_widget_get_height(GTK_WIDGET(area)) * scale, 1);
 	RenderFrame frame = {.options = get_view_options(), .width = width, .height = height};
 	if (viewer->model) {
+		if (viewer->is_framed)
+			fit_camera(&viewer->camera, viewer->model->minimum, viewer->model->maximum, (float)width / (float)height,
+				get_open_share(viewer));
 		pose_model(viewer->model, get_current_animation(viewer), viewer->time, viewer->globals);
 		get_joint_matrices(viewer->model, viewer->globals, viewer->joints);
 		Vector3 right, up;
@@ -253,6 +253,7 @@ static void update_drag(GtkGestureDrag *gesture, double offset_x, double offset_
 		pan_camera(&viewer->camera, right / height, down / height);
 	else
 		look_camera(&viewer->camera, right * LOOK_SPEED * speed, down * LOOK_SPEED * speed);
+	viewer->is_framed = FALSE;
 	gtk_gl_area_queue_render(GTK_GL_AREA(viewer->area));
 }
 
@@ -266,6 +267,7 @@ static gboolean scroll_view(GtkEventControllerScroll *controller, double dx, dou
 	double steps = gtk_event_controller_scroll_get_unit(controller) == GDK_SCROLL_UNIT_WHEEL ? dy
 		: dy / PIXELS_PER_STEP;
 	zoom_camera(&viewer->camera, (float)steps);
+	viewer->is_framed = FALSE;
 	gtk_gl_area_queue_render(GTK_GL_AREA(viewer->area));
 	return TRUE;
 }
@@ -339,6 +341,7 @@ Viewer *create_viewer(ViewerTimeChanged time_changed, gpointer data) {
 	/* Frames are drawn only when something changes, and the renderer keeps its own depth buffer */
 	gtk_gl_area_set_auto_render(GTK_GL_AREA(viewer->area), FALSE);
 	gtk_gl_area_set_has_depth_buffer(GTK_GL_AREA(viewer->area), FALSE);
+	gtk_widget_set_focusable(viewer->area, TRUE);
 	gtk_widget_set_hexpand(viewer->area, TRUE);
 	gtk_widget_set_vexpand(viewer->area, TRUE);
 	g_signal_connect(viewer->area, "realize", G_CALLBACK(realize_area), viewer);
@@ -376,23 +379,19 @@ void show_viewer_model(Viewer *viewer, Model *model) {
 	g_free(viewer->joints);
 	viewer->globals = model ? g_new(Matrix4, MAX(model->nodes->len, 1)) : NULL;
 	viewer->joints = model ? g_new(Matrix4, MAX(model->joints->len, 1)) : NULL;
-	if (model)
-		frame_model(viewer);
-	redraw_viewer(viewer);
+	frame_viewer(viewer);
 }
 
 
 void frame_viewer(Viewer *viewer) {
-	if (!viewer->model)
-		return;
-	frame_model(viewer);
+	frame_camera(&viewer->camera);
+	viewer->is_framed = TRUE;
 	redraw_viewer(viewer);
 }
 
 
-void set_viewer_cover(Viewer *viewer, int cover) {
+void set_viewer_cover(Viewer *viewer, GtkWidget *cover) {
 	viewer->cover = cover;
-	frame_viewer(viewer);
 }
 
 
