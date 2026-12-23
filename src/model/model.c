@@ -15,12 +15,10 @@
 
 /* Files that leave the timing out are played at the frame rate most exporters assume */
 #define DEFAULT_TICKS_PER_SECOND 25.0
-#define LOAD_STEPS (aiProcess_Triangulate | aiProcess_GenSmoothNormals | aiProcess_JoinIdenticalVertices \
+#define LOAD_STEPS (aiProcess_Triangulate | aiProcess_JoinIdenticalVertices \
 	| aiProcess_LimitBoneWeights | aiProcess_SortByPType | aiProcess_FlipUVs | aiProcess_ImproveCacheLocality \
 	| aiProcess_FindInvalidData | aiProcess_ValidateDataStructure | aiProcess_GenUVCoords | aiProcess_TransformUVCoords \
 	| aiProcess_PopulateArmatureData)
-/* The smoothing angle the Assimp documentation names as giving good results */
-#define SMOOTHING_ANGLE 80.0f
 /* A model file is untrusted, so its textures may only be regular files of a sane size, and pictures that would
  * decode into more pixels than this are refused from their header, before any pixel is made */
 #define MAXIMUM_TEXTURE_FILE_BYTES (256 * 1024 * 1024)
@@ -545,7 +543,6 @@ static Model *read_model(GFile *file, GCancellable *cancellable, GError **error)
 	struct aiPropertyStore *properties = aiCreatePropertyStore();
 	aiSetImportPropertyInteger(properties, AI_CONFIG_PP_SBP_REMOVE, aiPrimitiveType_POINT | aiPrimitiveType_LINE);
 	aiSetImportPropertyInteger(properties, AI_CONFIG_PP_LBW_MAX_WEIGHTS, JOINTS_PER_VERTEX);
-	aiSetImportPropertyFloat(properties, AI_CONFIG_PP_GSN_MAX_SMOOTHING_ANGLE, SMOOTHING_ANGLE);
 	g_mutex_lock(&import_lock);
 	/* A load replaced while it waited for the one before is not read either */
 	if (g_cancellable_set_error_if_cancelled(cancellable, error)) {

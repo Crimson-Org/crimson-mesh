@@ -45,17 +45,20 @@ static void add_row(GListStore *rows, const char *name, char *value) {
 }
 
 
-static char *describe_dimensions(const Model *model) {
+/* The three lengths have the same decimals, as many as the largest needs */
+static void add_dimension_rows(GListStore *rows, const Model *model) {
 	Vector3 size = subtract_vectors(model->maximum, model->minimum);
 	float largest = fmaxf(fmaxf(fmaxf(size.x, size.y), size.z), SMALLEST_SIZE);
 	int whole_digits = (int)floorf(log10f(largest)) + 1;
 	int decimals = CLAMP(DIMENSION_DIGITS - whole_digits, 0, MOST_DECIMALS);
-	return g_strdup_printf(TEXT_DIMENSIONS_VALUE, decimals, size.x, decimals, size.y, decimals, size.z);
+	add_row(rows, TEXT_WIDTH, g_strdup_printf(TEXT_LENGTH, decimals, size.x));
+	add_row(rows, TEXT_HEIGHT, g_strdup_printf(TEXT_LENGTH, decimals, size.y));
+	add_row(rows, TEXT_DEPTH, g_strdup_printf(TEXT_LENGTH, decimals, size.z));
 }
 
 
 static void add_model_rows(GListStore *rows, const Model *model) {
-	add_row(rows, TEXT_DIMENSIONS, describe_dimensions(model));
+	add_dimension_rows(rows, model);
 	add_row(rows, TEXT_TRIANGLES, format_count(model->triangle_count));
 	add_row(rows, TEXT_VERTICES, format_count(model->vertex_count));
 }

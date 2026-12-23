@@ -69,7 +69,9 @@
 #define TEXT_FILES_OPTION "[FILE...]"
 /* The info panel's section titles and the rows of its first two sections */
 #define TEXT_MODEL "Model"
-#define TEXT_DIMENSIONS "Width, height, depth"
+#define TEXT_WIDTH "Width"
+#define TEXT_HEIGHT "Height"
+#define TEXT_DEPTH "Depth"
 #define TEXT_TRIANGLES "Triangles"
 #define TEXT_VERTICES "Vertices"
 #define TEXT_MESHES "Meshes"
@@ -81,8 +83,7 @@
 #define TEXT_FILE_SIZE "Size"
 #define TEXT_CHANGED "Changed"
 #define TEXT_FOLDER "Folder"
-/* Width, height and depth, with as many decimals as the largest needs */
-#define TEXT_DIMENSIONS_VALUE "%.*f × %.*f × %.*f"
+#define TEXT_LENGTH "%.*f"
 /* A date and time as the user's language writes them */
 #define TEXT_CHANGED_VALUE "%x %H:%M"
 #define TEXT_TEXTURE_SIZE "%d × %d"

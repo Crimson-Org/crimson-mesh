@@ -12,6 +12,7 @@
 /* One corner of a triangle as the renderer uploads it */
 typedef struct {
 	float position[POINT_COMPONENTS];
+	/* All zero when the file has none, and each face then shows flat, as the glTF standard asks */
 	float normal[POINT_COMPONENTS];
 	float uv[TEXTURE_COORDINATES];
 	float colour[COLOUR_CHANNELS];
