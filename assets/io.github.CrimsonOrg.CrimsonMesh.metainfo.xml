@@ -8,12 +8,10 @@
 	<description>
 		<p>A 3D model viewer that opens glTF, FBX, OBJ, STL and dozens of other formats, with textures, skeletons and animations.</p>
 	</description>
-	<developer id="io.github.CrimsonOrg">
+	<developer id="io.github.crimsonorg">
 		<name>Crimson</name>
 	</developer>
-	<releases>
-		<release version="0.1.0" date="2026-10-21"/>
-	</releases>
+	<url type="homepage">https://github.com/Crimson-Org/crimson-mesh</url>
 	<launchable type="desktop-id">io.github.CrimsonOrg.CrimsonMesh.desktop</launchable>
 	<provides>
 		<binary>crimson-mesh</binary>
